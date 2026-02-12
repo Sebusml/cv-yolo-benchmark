@@ -1,0 +1,25 @@
+.venv/
+__pycache__/
+*.py[cod]
+
+# IDE/editor
+.idea/
+.vscode/
+
+# Runtime caches/config
+.cache/
+.config/
+
+# Generated outputs
+benchmarks/
+runs/
+
+# Local media and model artifacts
+videos/
+*.mp4
+*.pt
+
+# Python build artifacts
+*.egg-info/
+dist/
+build/
