@@ -6,6 +6,7 @@ import json
 import math
 import os
 import queue
+import re
 import subprocess
 import threading
 import time
@@ -125,13 +126,45 @@ def read_gpu(index: str = "0") -> Dict[str, Optional[float]]:
                 vals.append(None)
     while len(vals) < 5:
         vals.append(None)
-    return {
+    gpu = {
         "gpu_util_percent": vals[0],
         "gpu_mem_util_percent": vals[1],
         "gpu_power_w": vals[2],
         "gpu_mem_used_mb": vals[3],
         "gpu_mem_total_mb": vals[4],
     }
+    if gpu["gpu_util_percent"] is not None or gpu["gpu_power_w"] is not None:
+        return gpu
+
+    # Jetson fallback: parse tegrastats when nvidia-smi fields are unavailable.
+    try:
+        p2 = run_cmd(["bash", "-lc", "timeout 2s tegrastats --interval 1000"], timeout=3.0)
+    except Exception:
+        p2 = None
+    if p2 is None:
+        return gpu
+
+    text = (p2.stdout or "") + "\n" + (p2.stderr or "")
+    line = ""
+    for ln in reversed(text.splitlines()):
+        if ln.strip():
+            line = ln.strip()
+            break
+    if not line:
+        return gpu
+
+    m_util = re.search(r"GR3D_FREQ\s+(\d+)%", line)
+    if m_util:
+        gpu["gpu_util_percent"] = float(m_util.group(1))
+
+    # Prefer GPU-associated rails if present.
+    for rail in ["VDD_CPU_GPU_CV", "POM_5V_GPU", "VDD_GPU_SOC", "VDD_GPU"]:
+        m_power = re.search(rf"{rail}\s+(\d+)mW(?:/\d+mW)?", line)
+        if m_power:
+            gpu["gpu_power_w"] = float(m_power.group(1)) / 1000.0
+            break
+
+    return gpu
 
 
 def annotate_frame(frame: np.ndarray, fused: Dict[str, Any]) -> np.ndarray:
@@ -420,6 +453,10 @@ def inference_process(
     output_dir: str,
     max_latency_ms: float,
     model_parallel: bool,
+    detect_model: str,
+    classify_model: str,
+    pose_model: str,
+    enabled_tasks: List[str],
 ) -> None:
     from ultralytics import YOLO
 
@@ -427,11 +464,13 @@ def inference_process(
     out_dir.mkdir(parents=True, exist_ok=True)
     fused_path = out_dir / "fused_results.jsonl"
 
-    models = {
-        "detect": YOLO("yolo11x.pt"),
-        "classify": YOLO("yolo11x-cls.pt"),
-        "pose": YOLO("yolo11x-pose.pt"),
+    model_paths = {
+        "detect": detect_model,
+        "classify": classify_model,
+        "pose": pose_model,
     }
+    model_tasks = tuple(t for t in enabled_tasks if t in model_paths)
+    models = {task: YOLO(model_paths[task]) for task in model_tasks}
     model_fps: Dict[Tuple[str, str], Deque[float]] = defaultdict(lambda: deque(maxlen=30))
     fused_fps: Dict[str, Deque[float]] = defaultdict(lambda: deque(maxlen=30))
     stale_drop_total: Dict[str, int] = defaultdict(int)
@@ -442,8 +481,7 @@ def inference_process(
     pending_by_cam: Dict[str, Optional[Dict[str, Any]]] = {c: None for c in camera_ids}
     rr_index = 0
 
-    model_tasks = ("detect", "classify", "pose")
-    with ThreadPoolExecutor(max_workers=3) as pool, fused_path.open("w") as fused_file:
+    with ThreadPoolExecutor(max_workers=max(1, len(model_tasks))) as pool, fused_path.open("w") as fused_file:
         task_queues: Dict[str, queue.Queue] = {}
         result_queue: Optional[queue.Queue] = None
         worker_stop: Optional[threading.Event] = None
@@ -530,9 +568,9 @@ def inference_process(
                 ih = rec["image_height"]
                 iw = rec["image_width"]
                 task_results = rec["results"]
-                detect_payload = task_results["detect"]["payload"]
-                classify_payload = task_results["classify"]["payload"]
-                pose_payload = task_results["pose"]["payload"]
+                detect_payload = task_results.get("detect", {}).get("payload", {})
+                classify_payload = task_results.get("classify", {}).get("payload", {})
+                pose_payload = task_results.get("pose", {}).get("payload", {})
                 detections = detect_payload.get("detections", [])
                 people = pose_payload.get("people", [])
                 phone_detected = any(d.get("label") == "cell phone" for d in detections)
@@ -551,11 +589,7 @@ def inference_process(
                         "phone_detected": phone_detected,
                         "top_class": classify_payload.get("top1_label"),
                     },
-                    "timing_ms": {
-                        "detect": round(task_results["detect"]["inference_ms"], 3),
-                        "classify": round(task_results["classify"]["inference_ms"], 3),
-                        "pose": round(task_results["pose"]["inference_ms"], 3),
-                    },
+                    "timing_ms": {k: round(v["inference_ms"], 3) for k, v in task_results.items()},
                 }
                 fused_file.write(json.dumps(fused) + "\n")
 
@@ -734,13 +768,11 @@ def inference_process(
             h, w = frame.shape[:2]
 
             if not model_parallel:
-                futures = {
-                    task: pool.submit(run_single_model, model, task, frame)
-                    for task, model in models.items()
-                }
                 task_results: Dict[str, Dict[str, Any]] = {}
-                for task, fut in futures.items():
-                    res = fut.result()
+                if len(models) == 1:
+                    # Single-task sync mode: run directly to avoid thread-pool predictor churn.
+                    task, model = next(iter(models.items()))
+                    res = run_single_model(model, task, frame)
                     task_results[task] = res
                     model_fps[(camera_id, task)].append(time.time())
                     fps = 0.0
@@ -762,10 +794,38 @@ def inference_process(
                             "latency_ms": round(res["inference_ms"], 3),
                         }
                     )
+                else:
+                    futures = {
+                        task: pool.submit(run_single_model, model, task, frame)
+                        for task, model in models.items()
+                    }
+                    for task, fut in futures.items():
+                        res = fut.result()
+                        task_results[task] = res
+                        model_fps[(camera_id, task)].append(time.time())
+                        fps = 0.0
+                        dq = model_fps[(camera_id, task)]
+                        if len(dq) >= 2:
+                            fps = (len(dq) - 1) / max(1e-6, dq[-1] - dq[0])
+                        metrics_queue.put(
+                            {
+                                "timestamp": now_iso(),
+                                "event": "model_fps",
+                                "camera_id": camera_id,
+                                "model": task,
+                                "observed_fps": round(fps, 3),
+                                "drop_count_sec": None,
+                                "drop_count_total": None,
+                                "queue_depth": None,
+                                "image_width": int(w),
+                                "image_height": int(h),
+                                "latency_ms": round(res["inference_ms"], 3),
+                            }
+                        )
 
-                detect_payload = task_results["detect"]["payload"]
-                classify_payload = task_results["classify"]["payload"]
-                pose_payload = task_results["pose"]["payload"]
+                detect_payload = task_results.get("detect", {}).get("payload", {})
+                classify_payload = task_results.get("classify", {}).get("payload", {})
+                pose_payload = task_results.get("pose", {}).get("payload", {})
                 detections = detect_payload.get("detections", [])
                 people = pose_payload.get("people", [])
                 phone_detected = any(d.get("label") == "cell phone" for d in detections)
@@ -785,11 +845,7 @@ def inference_process(
                         "phone_detected": phone_detected,
                         "top_class": classify_payload.get("top1_label"),
                     },
-                    "timing_ms": {
-                        "detect": round(task_results["detect"]["inference_ms"], 3),
-                        "classify": round(task_results["classify"]["inference_ms"], 3),
-                        "pose": round(task_results["pose"]["inference_ms"], 3),
-                    },
+                    "timing_ms": {k: round(v["inference_ms"], 3) for k, v in task_results.items()},
                 }
                 fused_file.write(json.dumps(fused) + "\n")
 
@@ -1246,6 +1302,24 @@ def discover_sources(source_dir: Path) -> List[str]:
     return sorted(set(videos))
 
 
+def parse_tasks(raw: str) -> List[str]:
+    valid = {"detect", "classify", "pose"}
+    tasks = [x.strip().lower() for x in raw.split(",") if x.strip()]
+    if not tasks:
+        raise ValueError("no tasks provided")
+    bad = [t for t in tasks if t not in valid]
+    if bad:
+        raise ValueError(f"unsupported tasks: {', '.join(sorted(set(bad)))}")
+    deduped: List[str] = []
+    seen = set()
+    for t in tasks:
+        if t in seen:
+            continue
+        seen.add(t)
+        deduped.append(t)
+    return deduped
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Streaming benchmark: camera simulation + fused detect/classify/pose + metrics."
@@ -1273,8 +1347,21 @@ def main() -> int:
         action="store_true",
         help="Run detect/classify/pose in synchronized per-frame mode (disables default async model-parallel mode).",
     )
+    parser.add_argument("--detect-model", default="yolo11n.pt", help="Detection model path/name.")
+    parser.add_argument("--classify-model", default="yolo11n-cls.pt", help="Classification model path/name.")
+    parser.add_argument("--pose-model", default="yolo11n-pose.pt", help="Pose model path/name.")
+    parser.add_argument(
+        "--tasks",
+        default="detect,classify,pose",
+        help="Comma-separated model tasks to run. Options: detect,classify,pose",
+    )
     parser.add_argument("--no-progress", action="store_true", help="Disable rich progress rendering.")
     args = parser.parse_args()
+    try:
+        selected_tasks = parse_tasks(args.tasks)
+    except ValueError as e:
+        print(f"Error: {e}")
+        return 1
 
     os.environ.setdefault("XDG_CONFIG_HOME", str((Path.cwd() / ".config").resolve()))
     os.environ.setdefault("MPLCONFIGDIR", str((Path.cwd() / ".config" / "matplotlib").resolve()))
@@ -1328,6 +1415,10 @@ def main() -> int:
             str(out_dir),
             args.max_latency_ms,
             (not args.model_sync),
+            args.detect_model,
+            args.classify_model,
+            args.pose_model,
+            selected_tasks,
         ),
         name="inference_process",
     )

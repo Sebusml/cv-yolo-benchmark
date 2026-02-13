@@ -20,28 +20,28 @@ fi
 
 mkdir -p "$XDG_CONFIG_HOME"
 
-echo "Running detection (yolo11x.pt) on $SOURCE_DIR ..."
+echo "Running detection (yolo11n.pt) on $SOURCE_DIR ..."
 XDG_CONFIG_HOME="$XDG_CONFIG_HOME" "$YOLO_BIN" detect predict \
-  model=yolo11x.pt \
+  model=yolo11n.pt \
   source="$SOURCE_DIR" \
   project="$RUNS_ROOT" \
-  name=detect_yolo11x \
+  name=detect_yolo11n \
   exist_ok=True
 
-echo "Running classification (yolo11x-cls.pt) on $SOURCE_DIR ..."
+echo "Running classification (yolo11n-cls.pt) on $SOURCE_DIR ..."
 XDG_CONFIG_HOME="$XDG_CONFIG_HOME" "$YOLO_BIN" classify predict \
-  model=yolo11x-cls.pt \
+  model=yolo11n-cls.pt \
   source="$SOURCE_DIR" \
   project="$RUNS_ROOT" \
-  name=classify_yolo11x \
+  name=classify_yolo11n \
   exist_ok=True
 
-echo "Running pose (yolo11x-pose.pt) on $SOURCE_DIR ..."
+echo "Running pose (yolo11n-pose.pt) on $SOURCE_DIR ..."
 XDG_CONFIG_HOME="$XDG_CONFIG_HOME" "$YOLO_BIN" pose predict \
-  model=yolo11x-pose.pt \
+  model=yolo11n-pose.pt \
   source="$SOURCE_DIR" \
   project="$RUNS_ROOT" \
-  name=pose_yolo11x \
+  name=pose_yolo11n \
   exist_ok=True
 
 echo "Done. Outputs are under '$RUNS_ROOT/'."

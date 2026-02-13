@@ -3,9 +3,12 @@ url = "https://pypi.org/simple"
 verify_ssl = true
 name = "pypi"
 
+# Scope: Jetson Orin Nano (JetPack 6.2 / Python 3.10).
 [packages]
 ultralytics = "==8.4.14"
-pandas = "==3.0.0"
+numpy = "==1.26.1"
+opencv-python = "==4.10.0.84"
+pandas = "==2.3.3"
 plotly = "==6.5.2"
 seaborn = "==0.13.2"
 matplotlib = "==3.10.8"
@@ -14,7 +17,11 @@ ipywidgets = "==8.1.8"
 nbformat = "==5.10.4"
 rich = "==14.3.2"
 
+# Jetson note:
+# Install torch/torchvision manually from NVIDIA-compatible sources in README.
+# Do not pipenv-resolve torch/torchvision from PyPI on Jetson.
+
 [dev-packages]
 
 [requires]
-python_version = "3.12"
+python_version = "3.10"
